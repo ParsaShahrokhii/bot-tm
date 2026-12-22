@@ -1,348 +1,480 @@
+import io
+import logging
 import os
-from threading import Thread
-from flask import Flask
-import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
-from supabase import create_client, Client
+from typing import Optional
 
-# ----------------------------------------------------
-# 1. تنظیم وب‌سرور Flask برای فعال نگه‌داشتن پورت در Render (جلوگیری از خطای Timeout)
-# ----------------------------------------------------
-app = Flask(__name__)
+from PIL import Image
+import qrcode
+from supabase import Client, create_client
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
 
-@app.route('/')
-def home():
-    return "Bot is running successfully and live!"
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
-def run_flask():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+# States
+(
+    WAIT_TEXT_QR,
+    WAIT_WIFI_SSID,
+    WAIT_WIFI_PASS,
+    WAIT_VCARD_NAME,
+    WAIT_VCARD_PHONE,
+    WAIT_VCARD_EMAIL,
+    WAIT_LOGO_IMAGE,
+    WAIT_ADMIN_WELCOME,
+) = range(8)
 
-def keep_alive():
-    t = Thread(target=run_flask)
-    t.daemon = True
-    t.start()
-
-# ----------------------------------------------------
-# تنظیمات اختصاصی ربات، کانال و دیتابیس Supabase
-# ----------------------------------------------------
-TOKEN = "8310861690:AAH0_9qwNItT9WEmAFC0QNe7CFJPNw_VWcY"
-ADMIN_ID = 5995862782
-
-# تنظیمات کانال جدید
-CHANNEL_USERNAME = "@bot_Sazy"
-
-SUPABASE_URL = "https://badmbeumihdpjywddkli.supabase.co"
-SUPABASE_KEY = "sb_publishable_lMDNtw6RhPcviwWxdLMjcw_UzNeQ8GF"
-
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-
-bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
-admin_states = {}
-
-# ----------------------------------------------------
-# مدیریت متون پویا در دیتابیس bot_settings
-# ----------------------------------------------------
-DEFAULT_TEXTS = {
-    "welcome_text": (
-        "✨ <b>به ساندترک خوش اومدی!</b> ✨\n\n"
-        "🎧 <b>بهترین ربات آهنگ یاب</b>\n\n"
-        "فقط کد آهنگ رو بفرست و در چند ثانیه آهنگ کامل و اطلاعاتش همراه با ویدیو برات میفرستم."
-    ),
-    "join_text": (
-        "⚠️ <b>برای استفاده از ربات ابتدا باید در کانال ما عضو شوید!</b>\n\n"
-        "پس از عضویت، روی دکمه <b>«✅ عضو شدم»</b> کلیک کنید."
-    ),
-    "not_found_text": "❌ <b>کد مورد نظر در آرشیو ساندترک یافت نشد!</b>"
+COLORS = {
+    "black": ("مشکی", "#000000"),
+    "navy": ("سرمه‌ای", "#0f172a"),
+    "emerald": ("سبز زمردی", "#065f46"),
+    "crimson": ("زرشکی", "#991b1b"),
+    "indigo": ("نیلی", "#3730a3"),
 }
 
-def get_text(key):
+
+def get_env(name: str, required: bool = True) -> str:
+    val = os.getenv(name, "").strip()
+    if required and not val:
+        raise RuntimeError(f"متغیر محیطی {name} تنظیم نشده است.")
+    return val
+
+
+def init_supabase() -> Client:
+    url = get_env("SUPABASE_URL")
+    key = get_env("SUPABASE_KEY")
+    client = create_client(url, key)
+    logger.info("✅ اتصال به Supabase برقرار شد.")
+    return client
+
+
+def is_admin(user_id: int, admin_id: int) -> bool:
+    return user_id == admin_id
+
+
+def upsert_user(supabase: Client, user) -> None:
     try:
-        res = supabase.table("bot_settings").select("value").eq("key", key).execute()
-        if res.data and len(res.data) > 0:
-            return res.data[0]["value"]
-    except Exception as e:
-        print(f"Error reading text {key}: {e}")
-    return DEFAULT_TEXTS.get(key, "")
+        payload = {
+            "user_id": user.id,
+            "username": user.username or "",
+            "first_name": user.first_name or "",
+        }
+        supabase.table("users").upsert(payload, on_conflict="user_id").execute()
+    except Exception as exc:
+        logger.warning("خطا در ثبت کاربر: %s", exc)
 
-def set_text_in_db(key, value):
+
+def get_setting(supabase: Client, key: str, default: str = "") -> str:
     try:
-        supabase.table("bot_settings").upsert({"key": key, "value": value}, on_conflict="key").execute()
-        return True
-    except Exception as e:
-        print(f"Error saving text {key}: {e}")
-        return False
+        res = (
+            supabase.table("bot_settings")
+            .select("value")
+            .eq("key", key)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            return str(res.data[0].get("value", default))
+    except Exception as exc:
+        logger.warning("خطا در خواندن تنظیم %s: %s", key, exc)
+    return default
 
-# ----------------------------------------------------
-# بررسی عضویت کاربر در کانال عمومی
-# ----------------------------------------------------
-def check_channel_member(user_id):
+
+def set_setting(supabase: Client, key: str, value: str) -> None:
+    supabase.table("bot_settings").upsert({"key": key, "value": value}, on_conflict="key").execute()
+
+
+def log_qr(
+    supabase: Client,
+    user_id: int,
+    kind: str,
+    content: str,
+    color_key: str,
+    has_logo: bool,
+) -> None:
     try:
-        member = bot.get_chat_member(CHANNEL_USERNAME, user_id)
-        if member.status in ['creator', 'administrator', 'member']:
-            return True
-        return False
-    except Exception as e:
-        print(f"Error checking membership: {e}")
-        return True
+        supabase.table("qr_logs").insert(
+            {
+                "user_id": user_id,
+                "kind": kind,
+                "content": content[:1000],
+                "color_key": color_key,
+                "has_logo": has_logo,
+            }
+        ).execute()
+    except Exception as exc:
+        logger.warning("خطا در ثبت لاگ QR: %s", exc)
 
-# دکمه‌های شیشه‌ای جوین اجباری
-def get_join_keyboard():
-    markup = InlineKeyboardMarkup(row_width=1)
-    btn_channel = InlineKeyboardButton("📢 عضویت در کانال", url=f"https://t.me/{CHANNEL_USERNAME.replace('@', '')}")
-    btn_check = InlineKeyboardButton("✅ عضو شدم", callback_data="check_join")
-    markup.add(btn_channel, btn_check)
-    return markup
 
-# دکمه‌های شیشه‌ای زیر موزیک (لایک + اشتراک‌گذاری)
-def get_file_buttons(code, likes_count):
-    markup = InlineKeyboardMarkup()
-    btn_like = InlineKeyboardButton(f"❤️ لایک {likes_count}", callback_data=f"like_{code}")
-    btn_share = InlineKeyboardButton("🔄 اشتراک‌گذاری موزیک", switch_inline_query=f"کد موزیک {code}")
-    markup.add(btn_like)
-    markup.add(btn_share)
-    return markup
+def build_qr_image(
+    data: str,
+    color_key: str = "black",
+    logo_bytes: Optional[bytes] = None,
+) -> bytes:
+    _, fill_color = COLORS.get(color_key, COLORS["black"])
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(data)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color=fill_color, back_color="#ffffff").convert("RGBA")
 
-# ----------------------------------------------------
-# دستور /start و ثبت‌نام خودکار کاربر
-# ----------------------------------------------------
-@bot.message_handler(commands=["start"])
-def send_welcome(message):
-    user_id = message.from_user.id
-
-    try:
-        supabase.table("users").upsert({"user_id": user_id}, on_conflict="user_id").execute()
-    except Exception as e:
-        print(f"Error saving user: {e}")
-
-    if not check_channel_member(user_id):
-        bot.reply_to(message, get_text("join_text"), reply_markup=get_join_keyboard())
-        return
-
-    bot.reply_to(message, get_text("welcome_text"))
-
-# ----------------------------------------------------
-# پنل مدیریت متون برای ادمین (/settext)
-# ----------------------------------------------------
-@bot.message_handler(commands=["settext"])
-def start_set_text(message):
-    if message.from_user.id != ADMIN_ID:
-        bot.reply_to(message, "❌ <b>دسترسی غیرمجاز!</b>")
-        return
-
-    markup = InlineKeyboardMarkup(row_width=1)
-    btn1 = InlineKeyboardButton("📝 تغییر متن خوش‌آمدگویی", callback_data="set_text_welcome_text")
-    btn2 = InlineKeyboardButton("📝 تغییر متن جوین اجباری", callback_data="set_text_join_text")
-    btn3 = InlineKeyboardButton("📝 تغییر متن عدم یافتن کد", callback_data="set_text_not_found_text")
-    markup.add(btn1, btn2, btn3)
-
-    bot.reply_to(message, "⚙️ <b>مدیریت متون ربات:</b>\n\nکدام متن را می‌خواهید ویرایش کنید؟", reply_markup=markup)
-
-# ----------------------------------------------------
-# دستور /add مخصوص ادمین
-# ----------------------------------------------------
-@bot.message_handler(commands=["add"])
-def start_add_post(message):
-    if message.from_user.id != ADMIN_ID:
-        bot.reply_to(message, "❌ <b>دسترسی غیرمجاز!</b>")
-        return
-
-    admin_states[message.from_user.id] = {"step": "waiting_code"}
-    bot.reply_to(message, "👑 <b>پنل ثبت موزیک جدید</b>\n\nلطفاً <b>کد پست</b> را وارد کنید:")
-
-# ----------------------------------------------------
-# دستور /sendall مخصوص ادمین (ارسال همگانی)
-# ----------------------------------------------------
-@bot.message_handler(commands=["sendall"])
-def start_broadcast(message):
-    if message.from_user.id != ADMIN_ID:
-        bot.reply_to(message, "❌ <b>دسترسی غیرمجاز!</b>")
-        return
-
-    admin_states[message.from_user.id] = {"step": "waiting_broadcast_message"}
-    bot.reply_to(message, "📢 <b>ارسال همگانی:</b> پیامی که می‌خواهید برای همه ارسال شود را بفرستید:")
-
-# ----------------------------------------------------
-# مدیریت کلیک روی دکمه‌های شیشه‌ای
-# ----------------------------------------------------
-@bot.callback_query_handler(func=lambda call: True)
-def handle_callback(call):
-    user_id = call.from_user.id
-
-    if call.data == "check_join":
-        if check_channel_member(user_id):
-            bot.answer_callback_query(call.id, "✅ عضویت شما تایید شد! حالا می‌توانید کد ارسال کنید.")
-            bot.send_message(call.message.chat.id, "👇 <b>کد موزیک مورد نظرتان را بفرستید:</b>")
-        else:
-            bot.answer_callback_query(call.id, "❌ شما هنوز در کانال عضو نشده‌اید!", show_alert=True)
-        return
-
-    if call.data.startswith("set_text_") and user_id == ADMIN_ID:
-        key = call.data.replace("set_text_", "")
-        admin_states[user_id] = {"step": "waiting_new_text", "key": key}
-        bot.send_message(call.message.chat.id, f"📝 لطفاً <b>متن جدید</b> برای <code>{key}</code> را ارسال کنید:")
-        return
-
-    if call.data.startswith("like_"):
-        code = call.data.split("_")[1]
+    if logo_bytes:
         try:
-            res = supabase.table("music_posts").select("likes").eq("code", code).execute()
-            if res.data:
-                current_likes = res.data[0].get("likes", 0) or 0
-                new_likes = current_likes + 1
-                
-                supabase.table("music_posts").update({"likes": new_likes}).eq("code", code).execute()
-                
-                bot.edit_message_reply_markup(
-                    chat_id=call.message.chat.id,
-                    message_id=call.message.message_id,
-                    reply_markup=get_file_buttons(code, new_likes)
-                )
-                bot.answer_callback_query(call.id, "❤️ لایک شما با موفقیت ثبت شد!")
-        except Exception as e:
-            bot.answer_callback_query(call.id, "❌ خطا در ثبت لایک!")
-            print(f"Like error: {e}")
+            logo = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
+            qr_w, qr_h = img.size
+            max_logo = int(qr_w * 0.22)
+            logo.thumbnail((max_logo, max_logo), Image.Resampling.LANCZOS)
+            pos = ((qr_w - logo.width) // 2, (qr_h - logo.height) // 2)
+            img.paste(logo, pos, mask=logo)
+        except Exception as exc:
+            logger.warning("خطا در افزودن لوگو: %s", exc)
 
-# ----------------------------------------------------
-# دریافت پیام‌ها و مدیریت درخواست‌ها
-# ----------------------------------------------------
-@bot.message_handler(content_types=["text", "audio", "video", "document", "photo"])
-def handle_messages(message):
-    user_id = message.from_user.id
+    out = io.BytesIO()
+    img.convert("RGB").save(out, format="PNG")
+    return out.getvalue()
 
-    if user_id != ADMIN_ID and not check_channel_member(user_id):
-        bot.reply_to(message, get_text("join_text"), reply_markup=get_join_keyboard())
+
+def main_menu_keyboard(is_user_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("📝 QR متن / لینک", callback_data="menu:text"),
+            InlineKeyboardButton("📶 QR Wi-Fi", callback_data="menu:wifi"),
+        ],
+        [
+            InlineKeyboardButton("👤 کارت ویزیت", callback_data="menu:vcard"),
+            InlineKeyboardButton("🎨 تنظیمات رنگ و لوگو", callback_data="menu:style"),
+        ],
+    ]
+    if is_user_admin:
+        rows.append([InlineKeyboardButton("🛠 پنل ادمین", callback_data="menu:admin")])
+    return InlineKeyboardMarkup(rows)
+
+
+def style_keyboard(current_color: str, has_logo: bool) -> InlineKeyboardMarkup:
+    color_row_1 = [
+        InlineKeyboardButton(
+            f"{'✅ ' if k == current_color else ''}{label}",
+            callback_data=f"color:{k}",
+        )
+        for k, (label, _) in list(COLORS.items())[:3]
+    ]
+    color_row_2 = [
+        InlineKeyboardButton(
+            f"{'✅ ' if k == current_color else ''}{label}",
+            callback_data=f"color:{k}",
+        )
+        for k, (label, _) in list(COLORS.items())[3:]
+    ]
+    logo_text = "🖼 تغییر لوگو" if has_logo else "➕ آپلود لوگو"
+    rows = [
+        color_row_1,
+        color_row_2,
+        [
+            InlineKeyboardButton(logo_text, callback_data="logo:upload"),
+            InlineKeyboardButton("🗑 حذف لوگو", callback_data="logo:clear"),
+        ],
+        [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu:home")],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    supabase: Client = context.bot_data["supabase"]
+    admin_id: int = context.bot_data["admin_id"]
+    user = update.effective_user
+
+    upsert_user(supabase, user)
+
+    maintenance = get_setting(supabase, "maintenance", "off")
+    if maintenance == "on" and not is_admin(user.id, admin_id):
+        await update.message.reply_text("ربات موقتاً در حال بروزرسانی است.")
         return
 
-    if user_id == ADMIN_ID and user_id in admin_states and admin_states[user_id].get("step") == "waiting_new_text":
-        key = admin_states[user_id]["key"]
-        new_value = message.text
-        if set_text_in_db(key, new_value):
-            bot.reply_to(message, f"✅ متن <code>{key}</code> با موفقیت به‌روزرسانی شد!")
-        else:
-            bot.reply_to(message, "❌ خطا در بروزرسانی متن!")
-        del admin_states[user_id]
+    welcome = get_setting(
+        supabase,
+        "welcome_text",
+        "به <b>QR Studio</b> خوش آمدید! نوع QR موردنظرت را انتخاب کن:",
+    )
+    await update.message.reply_text(
+        welcome,
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(is_admin(user.id, admin_id)),
+    )
+
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    supabase: Client = context.bot_data["supabase"]
+    admin_id: int = context.bot_data["admin_id"]
+    if not is_admin(update.effective_user.id, admin_id):
+        await update.message.reply_text("دسترسی ادمین نداری.")
         return
 
-    if user_id == ADMIN_ID and user_id in admin_states and admin_states[user_id].get("step") == "waiting_broadcast_message":
-        del admin_states[user_id]
-        status_msg = bot.reply_to(message, "⏳ <i>در حال ارسال پیام به تمام کاربران...</i>")
-        try:
-            users_res = supabase.table("users").select("user_id").execute()
-            users = users_res.data
-            success_count = 0
-            fail_count = 0
+    users_count = len(supabase.table("users").select("user_id").execute().data or [])
+    logs_count = len(supabase.table("qr_logs").select("id").execute().data or [])
+    maintenance = get_setting(supabase, "maintenance", "off")
 
-            for u in users:
-                try:
-                    bot.copy_message(chat_id=u["user_id"], from_chat_id=message.chat.id, message_id=message.message_id)
-                    success_count += 1
-                except Exception:
-                    fail_count += 1
-
-            bot.edit_message_text(
-                f"✅ <b>پیام همگانی ارسال شد!</b>\n\nموفق: <code>{success_count}</code> | ناموفق: <code>{fail_count}</code>",
-                chat_id=message.chat.id,
-                message_id=status_msg.message_id
-            )
-        except Exception as e:
-            bot.edit_message_text(f"❌ خطا: <code>{e}</code>", chat_id=message.chat.id, message_id=status_msg.message_id)
-        return
-
-    if user_id == ADMIN_ID and user_id in admin_states:
-        state = admin_states[user_id]
-
-        if state["step"] == "waiting_code":
-            code = message.text.strip()
-            admin_states[user_id]["code"] = code
-            admin_states[user_id]["step"] = "waiting_audio"
-            bot.reply_to(message, f"✅ کد <code>{code}</code> ثبت شد. حالا <b>فایل صوتی</b> را بفرستید:")
-            return
-
-        elif state["step"] == "waiting_audio":
-            audio_id = message.audio.file_id if message.audio else (message.document.file_id if message.document else None)
-            if not audio_id:
-                bot.reply_to(message, "⚠️ لطفاً یک فایل صوتی بفرستید.")
-                return
-            admin_states[user_id]["audio_id"] = audio_id
-            admin_states[user_id]["step"] = "waiting_video"
-            bot.reply_to(message, "🎵 موزیک دریافت شد. حالا <b>فایل ویدیویی</b> را بفرستید:")
-            return
-
-        elif state["step"] == "waiting_video":
-            video_id = message.video.file_id if message.video else (message.document.file_id if message.document else None)
-            if not video_id:
-                bot.reply_to(message, "⚠️ لطفاً یک فایل ویدیویی بفرستید.")
-                return
-            admin_states[user_id]["video_id"] = video_id
-            admin_states[user_id]["step"] = "waiting_info"
-            bot.reply_to(message, "🎬 ویدیو دریافت شد. حالا <b>اطلاعات موزیک</b> (توضیحات/متن زیر ویدیو) را ارسال کنید:")
-            return
-
-        elif state["step"] == "waiting_info":
-            info = message.text or message.caption or "اطلاعاتی ثبت نشده است."
-            code = admin_states[user_id]["code"]
-            audio_id = admin_states[user_id]["audio_id"]
-            video_id = admin_states[user_id]["video_id"]
-
-            try:
-                data = {
-                    "code": code,
-                    "audio_id": audio_id,
-                    "video_id": video_id,
-                    "caption": info,
-                    "downloads": 0,
-                    "likes": 0
-                }
-                supabase.table("music_posts").upsert(data).execute()
-                bot.reply_to(message, f"🎉 <b>پست شماره <code>{code}</code> با موفقیت ثبت شد!</b>")
-            except Exception as e:
-                bot.reply_to(message, f"❌ خطا در ذخیره‌سازی: <code>{e}</code>")
-
-            del admin_states[user_id]
-            return
-
-    if message.text and not message.text.startswith("/"):
-        code = message.text.strip()
-        searching_msg = bot.reply_to(message, "🔍 <i>در حال جستجو در آرشیو...</i>")
-
-        try:
-            response = supabase.table("music_posts").select("audio_id, video_id, caption, downloads, likes").eq("code", code).execute()
-            result = response.data
-
-            if result and len(result) > 0:
-                post = result[0]
-                new_downloads = (post.get("downloads", 0) or 0) + 1
-                likes_count = post.get("likes", 0) or 0
-
-                supabase.table("music_posts").update({"downloads": new_downloads}).eq("code", code).execute()
-                bot.delete_message(message.chat.id, searching_msg.message_id)
-
-                bot.send_video(
-                    message.chat.id,
-                    post["video_id"],
-                    caption=f"🎬 <b>اطلاعات موزیک:</b>\n\n{post['caption']}"
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"حالت تعمیر: {'روشن ✅' if maintenance == 'on' else 'خاموش ❌'}",
+                    callback_data="admin:toggle_maint",
                 )
+            ],
+            [InlineKeyboardButton("✏️ تغییر پیام خوشامد", callback_data="admin:set_welcome")],
+            [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu:home")],
+        ]
+    )
+    await update.message.reply_text(
+        f"<b>پنل ادمین bot.tm</b>\n"
+        f"• کاربران: <code>{users_count}</code>\n"
+        f"• QRهای ساخته شده: <code>{logs_count}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
 
-                audio_caption = (
-                    f"🎶 <b>کد موزیک:</b> <code>{code}</code>\n"
-                    f"📊 <b>تعداد دانلود:</b> {new_downloads} بار"
-                )
-                bot.send_audio(
-                    message.chat.id,
-                    post["audio_id"],
-                    caption=audio_caption,
-                    reply_markup=get_file_buttons(code, likes_count)
-                ) 
 
-            else:
-                bot.edit_message_text(get_text("not_found_text"), chat_id=message.chat.id, message_id=searching_msg.message_id)
-        except Exception as e:
-            bot.edit_message_text(f"❌ خطا: <code>{e}</code>", chat_id=message.chat.id, message_id=searching_msg.message_id)
+async def send_qr_result(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    kind: str,
+    payload: str,
+    caption: str,
+) -> None:
+    supabase: Client = context.bot_data["supabase"]
+    user = update.effective_user
+    color_key = context.user_data.get("color_key", "black")
+    logo_bytes: Optional[bytes] = context.user_data.get("logo_bytes")
+
+    png_bytes = build_qr_image(payload, color_key=color_key, logo_bytes=logo_bytes)
+    log_qr(supabase, user.id, kind, payload, color_key, bool(logo_bytes))
+
+    await update.message.reply_photo(
+        photo=io.BytesIO(png_bytes),
+        caption=caption,
+        reply_markup=main_menu_keyboard(is_admin(user.id, context.bot_data["admin_id"])),
+    )
+
+
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    user = update.effective_user
+    supabase: Client = context.bot_data["supabase"]
+    admin_id: int = context.bot_data["admin_id"]
+
+    if data == "menu:home":
+        await query.edit_message_text(
+            "منوی اصلی <b>QR Studio</b>:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(is_admin(user.id, admin_id)),
+        )
+        return ConversationHandler.END
+
+    if data == "menu:text":
+        await query.edit_message_text("متن یا لینک موردنظرت را بفرست:")
+        return WAIT_TEXT_QR
+
+    if data == "menu:wifi":
+        await query.edit_message_text("نام شبکه Wi-Fi (SSID) را بفرست:")
+        return WAIT_WIFI_SSID
+
+    if data == "menu:vcard":
+        await query.edit_message_text("نام و نام خانوادگی برای کارت ویزیت را بفرست:")
+        return WAIT_VCARD_NAME
+
+    if data == "menu:style":
+        color_key = context.user_data.get("color_key", "black")
+        has_logo = bool(context.user_data.get("logo_bytes"))
+        await query.edit_message_text(
+            f"رنگ فعلی: <b>{COLORS[color_key][0]}</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=style_keyboard(color_key, has_logo),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("color:"):
+        color_key = data.split(":", 1)[1]
+        if color_key in COLORS:
+            context.user_data["color_key"] = color_key
+        has_logo = bool(context.user_data.get("logo_bytes"))
+        await query.edit_message_text(
+            f"رنگ انتخاب شد: <b>{COLORS[context.user_data.get('color_key', 'black')][0]}</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=style_keyboard(context.user_data.get("color_key", "black"), has_logo),
+        )
+        return ConversationHandler.END
+
+    if data == "logo:upload":
+        await query.edit_message_text("عکس لوگو را به‌صورت تصویر بفرست:")
+        return WAIT_LOGO_IMAGE
+
+    if data == "logo:clear":
+        context.user_data.pop("logo_bytes", None)
+        color_key = context.user_data.get("color_key", "black")
+        await query.edit_message_text(
+            "لوگو حذف شد.",
+            reply_markup=style_keyboard(color_key, False),
+        )
+        return ConversationHandler.END
+
+    if data == "menu:admin" and is_admin(user.id, admin_id):
+        users_count = len(supabase.table("users").select("user_id").execute().data or [])
+        logs_count = len(supabase.table("qr_logs").select("id").execute().data or [])
+        maintenance = get_setting(supabase, "maintenance", "off")
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"حالت تعمیر: {'روشن ✅' if maintenance == 'on' else 'خاموش ❌'}",
+                        callback_data="admin:toggle_maint",
+                    )
+                ],
+                [InlineKeyboardButton("✏️ تغییر پیام خوشامد", callback_data="admin:set_welcome")],
+                [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu:home")],
+            ]
+        )
+        await query.edit_message_text(
+            f"<b>پنل ادمین bot.tm</b>\n"
+            f"• کاربران: <code>{users_count}</code>\n"
+            f"• QRهای ساخته شده: <code>{logs_count}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return ConversationHandler.END
+
+    if data == "admin:toggle_maint" and is_admin(user.id, admin_id):
+        current = get_setting(supabase, "maintenance", "off")
+        next_val = "off" if current == "on" else "on"
+        set_setting(supabase, "maintenance", next_val)
+        await query.edit_message_text(f"حالت تعمیر روی <b>{next_val}</b> تنظیم شد.", parse_mode=ParseMode.HTML)
+        return ConversationHandler.END
+
+    if data == "admin:set_welcome" and is_admin(user.id, admin_id):
+        await query.edit_message_text("متن جدید پیام خوشامد را بفرست:")
+        return WAIT_ADMIN_WELCOME
+
+    return ConversationHandler.END
+
+
+async def handle_text_qr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = (update.message.text or "").strip()
+    await send_qr_result(update, context, "text", text, "✅ QR متن/لینک آماده شد.")
+    return ConversationHandler.END
+
+
+async def handle_wifi_ssid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["wifi_ssid"] = (update.message.text or "").strip()
+    await update.message.reply_text("رمز Wi-Fi را بفرست (اگر بدون رمز است `-` بزن):")
+    return WAIT_WIFI_PASS
+
+
+async def handle_wifi_pass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    ssid = context.user_data.pop("wifi_ssid", "")
+    password = (update.message.text or "").strip()
+    auth = "nopass" if password == "-" else "WPA"
+    payload = f"WIFI:T:{auth};S:{ssid};P:{'' if auth == 'nopass' else password};;"
+    await send_qr_result(update, context, "wifi", payload, f"✅ QR Wi-Fi برای «{ssid}» آماده شد.")
+    return ConversationHandler.END
+
+
+async def handle_vcard_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["vcard_name"] = (update.message.text or "").strip()
+    await update.message.reply_text("شماره تماس را بفرست:")
+    return WAIT_VCARD_PHONE
+
+
+async def handle_vcard_phone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["vcard_phone"] = (update.message.text or "").strip()
+    await update.message.reply_text("ایمیل را بفرست (یا `-` بزن):")
+    return WAIT_VCARD_EMAIL
+
+
+async def handle_vcard_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    name = context.user_data.pop("vcard_name", "")
+    phone = context.user_data.pop("vcard_phone", "")
+    email = (update.message.text or "").strip()
+    email_line = "" if email == "-" else f"EMAIL:{email}\n"
+    payload = (
+        "BEGIN:VCARD\n"
+        "VERSION:3.0\n"
+        f"FN:{name}\n"
+        f"TEL:{phone}\n"
+        f"{email_line}"
+        "END:VCARD"
+    )
+    await send_qr_result(update, context, "vcard", payload, f"✅ کارت ویزیت {name} آماده شد.")
+    return ConversationHandler.END
+
+
+async def handle_logo_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    photo = update.message.photo[-1]
+    file = await photo.get_file()
+    context.user_data["logo_bytes"] = await file.download_as_bytearray()
+    await update.message.reply_text(
+        "✅ لوگو ذخیره شد.",
+        reply_markup=main_menu_keyboard(is_admin(update.effective_user.id, context.bot_data["admin_id"])),
+    )
+    return ConversationHandler.END
+
+
+async def handle_admin_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    supabase: Client = context.bot_data["supabase"]
+    text = (update.message.text or "").strip()
+    set_setting(supabase, "welcome_text", text)
+    await update.message.reply_text("✅ پیام خوشامد بروزرسانی شد.")
+    return ConversationHandler.END
+
+
+def main() -> None:
+    token = get_env("BOT_TOKEN")
+    admin_id = int(get_env("ADMIN_ID"))
+    supabase = init_supabase()
+
+    app = Application.builder().token(token).build()
+    app.bot_data["supabase"] = supabase
+    app.bot_data["admin_id"] = admin_id
+
+    conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(callback_router)],
+        states={
+            WAIT_TEXT_QR: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_qr)],
+            WAIT_WIFI_SSID: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_wifi_ssid)],
+            WAIT_WIFI_PASS: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_wifi_pass)],
+            WAIT_VCARD_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_vcard_name)],
+            WAIT_VCARD_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_vcard_phone)],
+            WAIT_VCARD_EMAIL: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_vcard_email)],
+            WAIT_LOGO_IMAGE: [MessageHandler(filters.PHOTO, handle_logo_image)],
+            WAIT_ADMIN_WELCOME: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_welcome)],
+        },
+        fallbacks=[CommandHandler("start", start_cmd)],
+        per_message=False,
+    )
+
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(conv)
+
+    logger.info("🚀 ربات bot.tm در حال اجراست...")
+    app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
-    # روشن کردن سرور وب در پس‌زمینه برای رندر
-    keep_alive()
-    print("🤖 ربات و وب‌سرور داخلی روشن شدند...")
-    # شروع پولینگ ربات
-    bot.polling(none_stop=True, interval=0)
+    main()

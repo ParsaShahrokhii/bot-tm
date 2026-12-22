@@ -60,11 +60,13 @@ def init_supabase() -> Client:
     return client
 
 
-def is_admin(user_id: int, admin_id: int) -> bool:
-    return user_id == admin_id
+def is_admin(user_id: Optional[int], admin_id: int) -> bool:
+    return user_id is not None and user_id == admin_id
 
 
 def upsert_user(supabase: Client, user) -> None:
+    if not user:
+        return
     try:
         payload = {
             "user_id": user.id,
@@ -93,7 +95,9 @@ def get_setting(supabase: Client, key: str, default: str = "") -> str:
 
 
 def set_setting(supabase: Client, key: str, value: str) -> None:
-    supabase.table("bot_settings").upsert({"key": key, "value": value}, on_conflict="key").execute()
+    supabase.table("bot_settings").upsert(
+        {"key": key, "value": value}, on_conflict="key"
+    ).execute()
 
 
 def log_qr(
@@ -195,6 +199,8 @@ def style_keyboard(current_color: str, has_logo: bool) -> InlineKeyboardMarkup:
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
     supabase: Client = context.bot_data["supabase"]
     admin_id: int = context.bot_data["admin_id"]
     user = update.effective_user
@@ -202,7 +208,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     upsert_user(supabase, user)
 
     maintenance = get_setting(supabase, "maintenance", "off")
-    if maintenance == "on" and not is_admin(user.id, admin_id):
+    if maintenance == "on" and not is_admin(user.id if user else None, admin_id):
         await update.message.reply_text("ربات موقتاً در حال بروزرسانی است.")
         return
 
@@ -214,14 +220,17 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         welcome,
         parse_mode=ParseMode.HTML,
-        reply_markup=main_menu_keyboard(is_admin(user.id, admin_id)),
+        reply_markup=main_menu_keyboard(is_admin(user.id if user else None, admin_id)),
     )
 
 
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
     supabase: Client = context.bot_data["supabase"]
     admin_id: int = context.bot_data["admin_id"]
-    if not is_admin(update.effective_user.id, admin_id):
+    user = update.effective_user
+    if not is_admin(user.id if user else None, admin_id):
         await update.message.reply_text("دسترسی ادمین نداری.")
         return
 
@@ -257,26 +266,34 @@ async def send_qr_result(
     payload: str,
     caption: str,
 ) -> None:
+    if not update.message:
+        return
     supabase: Client = context.bot_data["supabase"]
     user = update.effective_user
     color_key = context.user_data.get("color_key", "black")
     logo_bytes: Optional[bytes] = context.user_data.get("logo_bytes")
 
     png_bytes = build_qr_image(payload, color_key=color_key, logo_bytes=logo_bytes)
-    log_qr(supabase, user.id, kind, payload, color_key, bool(logo_bytes))
+    if user:
+        log_qr(supabase, user.id, kind, payload, color_key, bool(logo_bytes))
 
     await update.message.reply_photo(
         photo=io.BytesIO(png_bytes),
         caption=caption,
-        reply_markup=main_menu_keyboard(is_admin(user.id, context.bot_data["admin_id"])),
+        reply_markup=main_menu_keyboard(
+            is_admin(user.id if user else None, context.bot_data["admin_id"])
+        ),
     )
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
+    if not query:
+        return ConversationHandler.END
     await query.answer()
     data = query.data or ""
     user = update.effective_user
+    user_id = user.id if user else None
     supabase: Client = context.bot_data["supabase"]
     admin_id: int = context.bot_data["admin_id"]
 
@@ -284,7 +301,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.edit_message_text(
             "منوی اصلی <b>QR Studio</b>:",
             parse_mode=ParseMode.HTML,
-            reply_markup=main_menu_keyboard(is_admin(user.id, admin_id)),
+            reply_markup=main_menu_keyboard(is_admin(user_id, admin_id)),
         )
         return ConversationHandler.END
 
@@ -314,11 +331,12 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         color_key = data.split(":", 1)[1]
         if color_key in COLORS:
             context.user_data["color_key"] = color_key
+        active_color = context.user_data.get("color_key", "black")
         has_logo = bool(context.user_data.get("logo_bytes"))
         await query.edit_message_text(
-            f"رنگ انتخاب شد: <b>{COLORS[context.user_data.get('color_key', 'black')][0]}</b>",
+            f"رنگ انتخاب شد: <b>{COLORS[active_color][0]}</b>",
             parse_mode=ParseMode.HTML,
-            reply_markup=style_keyboard(context.user_data.get("color_key", "black"), has_logo),
+            reply_markup=style_keyboard(active_color, has_logo),
         )
         return ConversationHandler.END
 
@@ -335,7 +353,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return ConversationHandler.END
 
-    if data == "menu:admin" and is_admin(user.id, admin_id):
+    if data == "menu:admin" and is_admin(user_id, admin_id):
         users_count = len(supabase.table("users").select("user_id").execute().data or [])
         logs_count = len(supabase.table("qr_logs").select("id").execute().data or [])
         maintenance = get_setting(supabase, "maintenance", "off")
@@ -360,14 +378,17 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return ConversationHandler.END
 
-    if data == "admin:toggle_maint" and is_admin(user.id, admin_id):
+    if data == "admin:toggle_maint" and is_admin(user_id, admin_id):
         current = get_setting(supabase, "maintenance", "off")
         next_val = "off" if current == "on" else "on"
         set_setting(supabase, "maintenance", next_val)
-        await query.edit_message_text(f"حالت تعمیر روی <b>{next_val}</b> تنظیم شد.", parse_mode=ParseMode.HTML)
+        await query.edit_message_text(
+            f"حالت تعمیر روی <b>{next_val}</b> تنظیم شد.",
+            parse_mode=ParseMode.HTML,
+        )
         return ConversationHandler.END
 
-    if data == "admin:set_welcome" and is_admin(user.id, admin_id):
+    if data == "admin:set_welcome" and is_admin(user_id, admin_id):
         await query.edit_message_text("متن جدید پیام خوشامد را بفرست:")
         return WAIT_ADMIN_WELCOME
 
@@ -375,18 +396,27 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def handle_text_qr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message:
+        return ConversationHandler.END
     text = (update.message.text or "").strip()
+    if not text:
+        await update.message.reply_text("متن خالی است؛ لطفاً متن یا لینک معتبر بفرست.")
+        return WAIT_TEXT_QR
     await send_qr_result(update, context, "text", text, "✅ QR متن/لینک آماده شد.")
     return ConversationHandler.END
 
 
 async def handle_wifi_ssid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message:
+        return ConversationHandler.END
     context.user_data["wifi_ssid"] = (update.message.text or "").strip()
     await update.message.reply_text("رمز Wi-Fi را بفرست (اگر بدون رمز است `-` بزن):")
     return WAIT_WIFI_PASS
 
 
 async def handle_wifi_pass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message:
+        return ConversationHandler.END
     ssid = context.user_data.pop("wifi_ssid", "")
     password = (update.message.text or "").strip()
     auth = "nopass" if password == "-" else "WPA"
@@ -396,18 +426,24 @@ async def handle_wifi_pass(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def handle_vcard_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message:
+        return ConversationHandler.END
     context.user_data["vcard_name"] = (update.message.text or "").strip()
     await update.message.reply_text("شماره تماس را بفرست:")
     return WAIT_VCARD_PHONE
 
 
 async def handle_vcard_phone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message:
+        return ConversationHandler.END
     context.user_data["vcard_phone"] = (update.message.text or "").strip()
     await update.message.reply_text("ایمیل را بفرست (یا `-` بزن):")
     return WAIT_VCARD_EMAIL
 
 
 async def handle_vcard_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message:
+        return ConversationHandler.END
     name = context.user_data.pop("vcard_name", "")
     phone = context.user_data.pop("vcard_phone", "")
     email = (update.message.text or "").strip()
@@ -425,17 +461,25 @@ async def handle_vcard_email(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def handle_logo_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.photo:
+        return ConversationHandler.END
     photo = update.message.photo[-1]
     file = await photo.get_file()
-    context.user_data["logo_bytes"] = await file.download_as_bytearray()
+    raw = await file.download_as_bytearray()
+    context.user_data["logo_bytes"] = bytes(raw)
+    user = update.effective_user
     await update.message.reply_text(
         "✅ لوگو ذخیره شد.",
-        reply_markup=main_menu_keyboard(is_admin(update.effective_user.id, context.bot_data["admin_id"])),
+        reply_markup=main_menu_keyboard(
+            is_admin(user.id if user else None, context.bot_data["admin_id"])
+        ),
     )
     return ConversationHandler.END
 
 
 async def handle_admin_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message:
+        return ConversationHandler.END
     supabase: Client = context.bot_data["supabase"]
     text = (update.message.text or "").strip()
     set_setting(supabase, "welcome_text", text)

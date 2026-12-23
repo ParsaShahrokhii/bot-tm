@@ -1,6 +1,9 @@
+import asyncio
 import io
 import logging
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Optional
 
 from PIL import Image
@@ -43,6 +46,23 @@ COLORS = {
     "crimson": ("زرشکی", "#991b1b"),
     "indigo": ("نیلی", "#3730a3"),
 }
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    logger.info("🌐 سرور سلامت روی پورت %s فعال شد.", port)
 
 
 def get_env(name: str, required: bool = True) -> str:
@@ -491,6 +511,11 @@ def main() -> None:
     token = get_env("BOT_TOKEN")
     admin_id = int(get_env("ADMIN_ID"))
     supabase = init_supabase()
+
+    start_health_server()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
     app = Application.builder().token(token).build()
     app.bot_data["supabase"] = supabase
